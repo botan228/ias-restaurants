@@ -1,0 +1,31 @@
+# Запускается на Docker Runner в одноразовой службе PostgreSQL.
+# Переменная CI_DB_SECRET хранится в GitLab, отдельно от репозитория.
+stages: [test]
+
+inventory-test:
+  stage: test
+  image: python:3.12-slim-bookworm
+  services:
+    - name: postgres:16-bookworm
+      alias: db
+  variables:
+    POSTGRES_USER: postgres
+    POSTGRES_DB: inventory_ci
+    POSTGRES_PASSWORD: "$CI_DB_SECRET"
+    PGHOST: db
+    PGDATABASE: inventory_ci
+    PGUSER: postgres
+    PGPORT: "5432"
+    PGCLIENTENCODING: UTF8
+    PGCONNECT_TIMEOUT: "5"
+    PSQL: psql
+  before_script:
+    - 'test -n "$CI_DB_SECRET" || { echo "Задайте переменную CI_DB_SECRET в настройках GitLab"; exit 1; }'
+    - apt-get update -qq
+    - apt-get install -y --no-install-recommends postgresql-client
+    - python -m pip install --disable-pip-version-check pandas==2.3.3
+  script:
+    - export PGPASSWORD="$CI_DB_SECRET"
+    - python tests/test_generator.py
+    - python deploy/check_ci.py
+    - python grafana/check_panels.py

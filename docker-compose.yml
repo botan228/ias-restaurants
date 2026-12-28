@@ -1,0 +1,196 @@
+# Локальная демонстрация. Создайте .env один раз через deploy/create_env.py.
+name: ias_stock_lab
+
+x-db-ready: &db-ready
+  db:
+    condition: service_healthy
+
+x-web-env: &web-env
+  GF_SECURITY_ADMIN_USER: admin
+  GF_USERS_ALLOW_SIGN_UP: "false"
+  GF_USERS_AUTO_ASSIGN_ORG: "true"
+  GF_USERS_AUTO_ASSIGN_ORG_ROLE: Viewer
+  GF_AUTH_ANONYMOUS_ENABLED: "false"
+  GF_ANALYTICS_REPORTING_ENABLED: "false"
+  GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+  GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+  GF_PLUGINS_PREINSTALL_DISABLED: "true"
+
+x-dashboard: &dashboard
+  image: grafana/grafana:11.6.16
+  depends_on:
+    etl:
+      condition: service_completed_successfully
+  networks: [app]
+
+services:
+  db:
+    image: postgres:16-bookworm
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: inventory
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C.UTF-8"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Run deploy/create_env.py}"
+      ETL_PASSWORD: "${ETL_PASSWORD:?Run deploy/create_env.py}"
+      DIRECTOR_PASSWORD: "${DIRECTOR_PASSWORD:?Run deploy/create_env.py}"
+      IT_PASSWORD: "${IT_PASSWORD:?Run deploy/create_env.py}"
+      BRANCH1_PASSWORD: "${BRANCH1_PASSWORD:?Run deploy/create_env.py}"
+      BRANCH2_PASSWORD: "${BRANCH2_PASSWORD:?Run deploy/create_env.py}"
+      BRANCH3_PASSWORD: "${BRANCH3_PASSWORD:?Run deploy/create_env.py}"
+      EXPORTER_PASSWORD: "${EXPORTER_PASSWORD:?Run deploy/create_env.py}"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./sql/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./sql/02_demo.sql:/docker-entrypoint-initdb.d/02_demo.sql:ro
+      - ./sql/03_views.sql:/docker-entrypoint-initdb.d/03_views.sql:ro
+      - ./sql/04_mart.sql:/docker-entrypoint-initdb.d/04_mart.sql:ro
+      - ./app/07_etl.sql:/docker-entrypoint-initdb.d/07_etl.sql:ro
+      - ./grafana/08_access.sql:/docker-entrypoint-initdb.d/08_access.sql:ro
+      - ./deploy/09_monitor.sql:/docker-entrypoint-initdb.d/09_monitor.sql:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD="$$POSTGRES_PASSWORD" psql -X -h 127.0.0.1
+          -U postgres -d inventory -Atqc
+          "SELECT 1 WHERE to_regclass('mart.loss_detail') IS NOT NULL AND
+          to_regrole('ias_exporter') IS NOT NULL" | grep -qx 1
+      interval: 5s
+      timeout: 4s
+      start_period: 30s
+      retries: 20
+    networks: [app, monitor]
+
+  etl:
+    build:
+      context: ./app
+      dockerfile: ../deploy/Dockerfile.etl
+    depends_on: *db-ready
+    environment:
+      PGHOST: db
+      PGPORT: "5432"
+      PGDATABASE: inventory
+      PGUSER: ias_etl
+      PGPASSWORD: "${ETL_PASSWORD:?Run deploy/create_env.py}"
+      PGCONNECT_TIMEOUT: "10"
+      PGCLIENTENCODING: UTF8
+      PSQL: psql
+    networks: [app]
+    restart: "no"
+
+  exporter:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    environment:
+      DATA_SOURCE_URI: db:5432/inventory?sslmode=disable
+      DATA_SOURCE_USER: ias_exporter
+      DATA_SOURCE_PASS: "${EXPORTER_PASSWORD:?Run deploy/create_env.py}"
+    depends_on: *db-ready
+    networks: [monitor, metrics]
+
+  prometheus:
+    image: prom/prometheus:v3.5.1
+    depends_on: [exporter]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --storage.tsdb.retention.size=1GB
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - promdata:/prometheus
+    networks: [metrics]
+
+  grafana-director:
+    <<: *dashboard
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      <<: *web-env
+      GF_AUTH_LOGIN_COOKIE_NAME: ias_director_session
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_DIRECTOR_PASSWORD:?Run deploy/create_env.py}"
+      GF_SECURITY_SECRET_KEY: "${GRAFANA_DIRECTOR_KEY:?Run deploy/create_env.py}"
+      SQL_USER: ias_director
+      SQL_PASSWORD: "${DIRECTOR_PASSWORD:?Run deploy/create_env.py}"
+    volumes:
+      - web_director:/var/lib/grafana
+      - ./grafana/provisioning/director:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards/director:/var/lib/grafana/dashboards:ro
+
+  grafana-it:
+    <<: *dashboard
+    networks: [app, metrics]
+    ports: ["127.0.0.1:3001:3000"]
+    environment:
+      <<: *web-env
+      GF_AUTH_LOGIN_COOKIE_NAME: ias_it_session
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_IT_PASSWORD:?Run deploy/create_env.py}"
+      GF_SECURITY_SECRET_KEY: "${GRAFANA_IT_KEY:?Run deploy/create_env.py}"
+      SQL_USER: ias_it
+      SQL_PASSWORD: "${IT_PASSWORD:?Run deploy/create_env.py}"
+    volumes:
+      - web_it:/var/lib/grafana
+      - ./grafana/provisioning/it:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards/it:/var/lib/grafana/dashboards:ro
+
+  grafana-branch1:
+    <<: *dashboard
+    profiles: [branches]
+    ports: ["127.0.0.1:3011:3000"]
+    environment:
+      <<: *web-env
+      GF_AUTH_LOGIN_COOKIE_NAME: ias_branch1_session
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_BRANCH1_PASSWORD:?Run deploy/create_env.py}"
+      GF_SECURITY_SECRET_KEY: "${GRAFANA_BRANCH1_KEY:?Run deploy/create_env.py}"
+      SQL_USER: ias_branch1
+      SQL_PASSWORD: "${BRANCH1_PASSWORD:?Run deploy/create_env.py}"
+    volumes:
+      - web_branch1:/var/lib/grafana
+      - ./grafana/provisioning/director:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards/director:/var/lib/grafana/dashboards:ro
+
+  grafana-branch2:
+    <<: *dashboard
+    profiles: [branches]
+    ports: ["127.0.0.1:3012:3000"]
+    environment:
+      <<: *web-env
+      GF_AUTH_LOGIN_COOKIE_NAME: ias_branch2_session
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_BRANCH2_PASSWORD:?Run deploy/create_env.py}"
+      GF_SECURITY_SECRET_KEY: "${GRAFANA_BRANCH2_KEY:?Run deploy/create_env.py}"
+      SQL_USER: ias_branch2
+      SQL_PASSWORD: "${BRANCH2_PASSWORD:?Run deploy/create_env.py}"
+    volumes:
+      - web_branch2:/var/lib/grafana
+      - ./grafana/provisioning/director:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards/director:/var/lib/grafana/dashboards:ro
+
+  grafana-branch3:
+    <<: *dashboard
+    profiles: [branches]
+    ports: ["127.0.0.1:3013:3000"]
+    environment:
+      <<: *web-env
+      GF_AUTH_LOGIN_COOKIE_NAME: ias_branch3_session
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_BRANCH3_PASSWORD:?Run deploy/create_env.py}"
+      GF_SECURITY_SECRET_KEY: "${GRAFANA_BRANCH3_KEY:?Run deploy/create_env.py}"
+      SQL_USER: ias_branch3
+      SQL_PASSWORD: "${BRANCH3_PASSWORD:?Run deploy/create_env.py}"
+    volumes:
+      - web_branch3:/var/lib/grafana
+      - ./grafana/provisioning/director:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards/director:/var/lib/grafana/dashboards:ro
+
+networks:
+  app: {}
+  monitor:
+    internal: true
+  metrics:
+    internal: true
+volumes:
+  pgdata: {}
+  promdata: {}
+  web_director: {}
+  web_it: {}
+  web_branch1: {}
+  web_branch2: {}
+  web_branch3: {}
+
